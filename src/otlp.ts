@@ -1,7 +1,7 @@
-import { type Tracer } from '@opentelemetry/api';
-import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
+import { TraceFlags, type Tracer } from '@opentelemetry/api';
+import { BoundedExporter } from './transport.js';
 import { Resource } from '@opentelemetry/resources';
-import { BatchSpanProcessor, type SpanProcessor } from '@opentelemetry/sdk-trace-base';
+import { BatchSpanProcessor, type ReadableSpan, type SpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import type { ResolvedConfig } from './config.js';
 
@@ -12,7 +12,19 @@ export interface OtelRuntime {
 }
 
 const TRACER_NAME = '@traceroot-ai/deepseek-harness';
-const EXPORT_TIMEOUT_MS = 4000;
+
+class BoundedBatchProcessor extends BatchSpanProcessor {
+  constructor(private readonly transport: BoundedExporter) {
+    super(transport, { maxQueueSize: 1024, maxExportBatchSize: 32, exportTimeoutMillis: 5000 });
+  }
+
+  override onEnd(span: ReadableSpan): void {
+    if ((span.spanContext().traceFlags & TraceFlags.SAMPLED) !== 0 && this.transport.reserve()) {
+      super.onEnd(span);
+    }
+  }
+}
+
 
 export function createOtelRuntime(
   config: ResolvedConfig,
@@ -25,20 +37,8 @@ export function createOtelRuntime(
     resourceAttrs['deployment.environment'] = config.environment;
   }
 
-  const processor =
-    customSpanProcessor ??
-    new BatchSpanProcessor(
-      new OTLPTraceExporter({
-        url: config.otlpEndpoint,
-        headers: config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {},
-        timeoutMillis: EXPORT_TIMEOUT_MS,
-      }),
-      {
-        maxQueueSize: 1024,
-        maxExportBatchSize: 64,
-        exportTimeoutMillis: 5000,
-      },
-    );
+  const exporter = new BoundedExporter(config);
+  const processor = customSpanProcessor ?? new BoundedBatchProcessor(exporter);
 
   const provider = new NodeTracerProvider({
     resource: Resource.default().merge(new Resource(resourceAttrs)),
@@ -51,6 +51,19 @@ export function createOtelRuntime(
   return {
     tracer: provider.getTracer(TRACER_NAME),
     forceFlush: () => provider.forceFlush(),
-    shutdown: () => provider.shutdown(),
+    shutdown: async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          provider.shutdown(),
+          new Promise<void>(resolve => { timer = setTimeout(resolve, 10000); }),
+        ]);
+      } catch {
+        console.warn('[traceroot] shutdown_failed');
+      } finally {
+        clearTimeout(timer);
+        await exporter.shutdown();
+      }
+    },
   };
 }
