@@ -266,3 +266,57 @@ test('default content does not export user, reasoning, tool or raw error content
     assert.doesNotMatch(JSON.stringify({ attributes: span.attributes, status: span.status }), /private-sentinel/);
   }
 });
+
+test('attempt, pending tool and total child caps count omitted events once', () => {
+  const { exporter, bridge } = makeBridge();
+  const session = { id: 'capacity' };
+  let seq = 0;
+  const emit = (type: string, data: Record<string, unknown>) =>
+    bridge.onSessionEvent(session, { seq: seq++, time: Date.now(), type, data: { turn: 1, ...data } });
+  emit('turn/start', {});
+  for (let i = 0; i < 129; i++) emit('assistant/message', { step: i });
+  for (let i = 0; i < 129; i++) emit('tool/call', { callId: String(i), name: 'read' });
+  for (let i = 0; i < 128; i++) emit('tool/result', { message: { toolCallId: String(i) } });
+  for (let i = 0; i < 257; i++) {
+    emit('tool/call', { callId: String(i + 200), name: 'read' });
+    emit('tool/result', { message: { toolCallId: String(i + 200) } });
+  }
+  emit('turn/end', {});
+  const spans = exporter.getFinishedSpans();
+  assert.equal(spans.length, 513);
+  const root = spans.at(-1)!;
+  assert.equal(root.attributes['dsh.trace.dropped_events'], 3);
+  assert.equal(root.attributes['dsh.usage.excluded_attempts'], 129);
+  assert.equal(root.attributes['dsh.trace.incomplete'], true);
+});
+
+test('global retained content budget omits overflow and releases on disposal', () => {
+  const { exporter, bridge } = makeBridge();
+  const text = 'x'.repeat(4096);
+  let seq = 0;
+  for (let i = 0; i < 5; i++) {
+    const session = { id: 'budget-' + i };
+    bridge.onSessionEvent(session, { seq: seq++, time: 100, type: 'turn/start', data: { turn: 1 } });
+    for (let j = 0; j < 128; j++) {
+      bridge.onSessionEvent(session, { seq: seq++, time: 101, type: 'tool/call', data: { turn: 1, callId: String(j), name: 'read', arguments: text } });
+    }
+  }
+  const last = { id: 'budget-4' };
+  bridge.onSessionEvent(last, { seq: seq++, time: 102, type: 'tool/result', data: { turn: 1, message: { toolCallId: '0' } } });
+  assert.equal(exporter.getFinishedSpans()[0].attributes['gen_ai.tool.call.arguments'], undefined);
+  bridge.onSessionDisposed({ id: 'budget-0' });
+  bridge.onSessionEvent(last, { seq: seq++, time: 103, type: 'tool/call', data: { turn: 1, callId: 'new', name: 'read', arguments: text } });
+  bridge.onSessionEvent(last, { seq: seq++, time: 104, type: 'tool/result', data: { turn: 1, message: { toolCallId: 'new' } } });
+  assert.equal(exporter.getFinishedSpans().at(-1)!.attributes['gen_ai.tool.call.arguments'], text);
+});
+
+test('unsettled model step is excluded once at turn close', () => {
+  const { exporter, bridge } = makeBridge();
+  const session = { id: 'unsettled' };
+  bridge.onSessionEvent(session, { seq: 1, time: 100, type: 'turn/start', data: { turn: 1 } });
+  bridge.onSessionEvent(session, { seq: 2, time: 101, type: 'step/start', data: { turn: 1, step: 1 } });
+  bridge.onSessionEvent(session, { seq: 3, time: 102, type: 'step/end', data: { turn: 1, step: 1 } });
+  bridge.onSessionEvent(session, { seq: 4, time: 103, type: 'turn/end', data: { turn: 1, reason: { kind: 'error' } } });
+  assert.equal(exporter.getFinishedSpans().length, 1);
+  assert.equal(exporter.getFinishedSpans()[0].attributes['dsh.usage.excluded_attempts'], 1);
+});

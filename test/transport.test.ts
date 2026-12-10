@@ -99,3 +99,91 @@ test('healthy local receiver drains multiple batches serially', async () => {
     source.close();
   }
 });
+
+test('saturated queue keeps 1024 spans and drains one request at a time', async (t) => {
+  const warnings = t.mock.method(console, 'warn', () => {});
+  let requests = 0;
+  let active = 0;
+  let peak = 0;
+  const source = createServer((req, res) => {
+    active++;
+    peak = Math.max(active, peak);
+    req.resume();
+    req.on('end', () => { requests++; active--; res.end(); });
+  });
+  source.listen(0, '127.0.0.1');
+  await once(source, 'listening');
+  const origin = source.address();
+  assert.ok(origin && typeof origin === 'object');
+  const runtime = createOtelRuntime(resolveConfig({}, {
+    TRACEROOT_API_KEY: 'fixture-only',
+    TRACEROOT_HOST_URL: `http://127.0.0.1:${origin.port}`,
+  }));
+  try {
+    for (let i = 0; i < 1100; i++) runtime.tracer.startSpan('test').end();
+    const start = performance.now();
+    await runtime.shutdown();
+    assert.ok(performance.now() - start < 10250);
+    assert.equal(requests, 32);
+    assert.equal(peak, 1);
+    assert.ok(warnings.mock.calls.some(call => String(call.arguments[0]).includes('dropped=76 failed_or_uncertain=0')));
+  } finally {
+    source.closeAllConnections();
+    source.close();
+  }
+});
+
+test('saturated stalled receiver shuts down without surviving connections', async () => {
+  const source = createServer(req => req.resume());
+  source.listen(0, '127.0.0.1');
+  await once(source, 'listening');
+  const origin = source.address();
+  assert.ok(origin && typeof origin === 'object');
+  const runtime = createOtelRuntime(resolveConfig({}, {
+    TRACEROOT_API_KEY: 'fixture-only',
+    TRACEROOT_HOST_URL: `http://127.0.0.1:${origin.port}`,
+  }));
+  try {
+    for (let i = 0; i < 1100; i++) runtime.tracer.startSpan('test').end();
+    const start = performance.now();
+    await runtime.shutdown();
+    assert.ok(performance.now() - start < 10250);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    const sockets = await new Promise<number>((resolve, reject) => source.getConnections((err, count) => err ? reject(err) : resolve(count)));
+    assert.equal(sockets, 0);
+  } finally {
+    source.closeAllConnections();
+    source.close();
+  }
+});
+
+test('oversized batches are split below the encoded payload ceiling', async () => {
+  const payloadSizes: number[] = [];
+  const source = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      payloadSizes.push(gunzipSync(Buffer.concat(chunks)).length);
+      res.end();
+    });
+  });
+  source.listen(0, '127.0.0.1');
+  await once(source, 'listening');
+  const origin = source.address();
+  assert.ok(origin && typeof origin === 'object');
+  const runtime = createOtelRuntime(resolveConfig({}, {
+    TRACEROOT_API_KEY: 'fixture-only',
+    TRACEROOT_HOST_URL: `http://127.0.0.1:${origin.port}`,
+  }));
+  try {
+    for (let i = 0; i < 32; i++) runtime.tracer.startSpan('test', {
+      attributes: { input: 'x'.repeat(4096), output: 'y'.repeat(4096) },
+    }).end();
+    await runtime.shutdown();
+    assert.ok(payloadSizes.length > 1);
+    assert.ok(payloadSizes.every(size => size <= 256 * 1024));
+  } finally {
+    source.closeAllConnections();
+    source.close();
+  }
+});

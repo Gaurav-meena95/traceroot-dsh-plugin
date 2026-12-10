@@ -11,7 +11,7 @@ import type { ContentBlock, DshSession, DshSessionEvent, TokenUsage } from './ty
 interface PendingToolCall {
   callId: string;
   name: string;
-  arguments: string;
+  arguments?: string;
   startTimeMs: number;
   turn: number;
   step: number;
@@ -133,7 +133,7 @@ export class DshTraceBridge {
         break;
       case 'step/end': {
         const state = this.getLatestTurn(session.id, data.turn);
-        if (state) state.stepStartTimes.clear();
+        if (state) this.excludeUnsettled(state);
         break;
       }
       case 'assistant/attempt':
@@ -251,7 +251,7 @@ export class DshTraceBridge {
   private handleStepStart(sessionId: string, timeMs: number, data: Record<string, unknown>): void {
     const state = this.getLatestTurn(sessionId, data.turn);
     if (!state || typeof data.step !== 'number') return;
-    state.stepStartTimes.clear();
+    this.excludeUnsettled(state);
     state.stepStartTimes.set(data.step, timeMs);
   }
 
@@ -266,12 +266,22 @@ export class DshTraceBridge {
 
     const step = typeof data.step === 'number' ? data.step : 0;
     const startTimeMs = state.stepStartTimes.get(step) ?? timeMs;
-    if (state.attempts >= MAX_ATTEMPTS || !this.admitChild(state)) { this.markIncomplete(state); state.excluded++; return; }
+    state.stepStartTimes.delete(step);
+    if (state.attempts >= MAX_ATTEMPTS) {
+      this.markIncomplete(state);
+      state.excluded++;
+      return;
+    }
+    if (!this.admitChild(state)) {
+      state.excluded++;
+      return;
+    }
     state.attempts++;
-    const outputText = this.captureContent && !failed ? extractMessageText(data.message) : undefined;
+    let outputText = this.captureContent && !failed ? extractMessageText(data.message) : undefined;
     if (outputText !== undefined && this.retainedBytes() <= 2 * 1024 * 1024 - MAX_ATTR_BYTES) {
       state.lastAssistantText = truncate(outputText);
     } else if (outputText !== undefined) {
+      outputText = undefined;
       this.markIncomplete(state);
     }
 
@@ -317,15 +327,20 @@ export class DshTraceBridge {
     if (!state) return;
     const callId = typeof data.callId === 'string' ? data.callId : undefined;
     const name = typeof data.name === 'string' ? data.name : 'unknown_tool';
-    if (!callId || Buffer.byteLength(callId) > 256 || Buffer.byteLength(name) > 256) return;
+    if (!callId || Buffer.byteLength(callId) > 256 || Buffer.byteLength(name) > 256) { this.markIncomplete(state); return; }
     if (state.pendingToolCalls.has(callId)) return;
     if (state.pendingToolCalls.size >= 128) { this.markIncomplete(state); return; }
-    if (this.captureContent && this.retainedBytes() > 2 * 1024 * 1024 - MAX_ATTR_BYTES) this.markIncomplete(state);
+    let args: string | undefined;
+    if (this.captureContent && typeof data.arguments === 'string') {
+      const text = truncate(data.arguments);
+      if (this.retainedBytes() + Buffer.byteLength(text) <= 2 * 1024 * 1024) args = text;
+      else this.markIncomplete(state);
+    }
 
     state.pendingToolCalls.set(callId, {
       callId,
       name,
-      arguments: this.captureContent && typeof data.arguments === 'string' && this.retainedBytes() < 2 * 1024 * 1024 - MAX_ATTR_BYTES ? truncate(data.arguments) : '',
+      arguments: args,
       startTimeMs: timeMs,
       turn: state.turn,
       step: typeof data.step === 'number' ? data.step : 0,
@@ -354,7 +369,7 @@ export class DshTraceBridge {
       'dsh.turn': state.turn,
     };
     if (pending) {
-      if (this.captureContent) attrs['gen_ai.tool.call.arguments'] = pending.arguments;
+      if (pending.arguments !== undefined) attrs['gen_ai.tool.call.arguments'] = pending.arguments;
       attrs['dsh.step'] = pending.step;
     }
     if (resultText !== undefined) {
@@ -393,6 +408,7 @@ export class DshTraceBridge {
       });
     }
 
+    this.excludeUnsettled(state);
     this.finishPending(state, timeMs);
     state.rootSpan.setAttribute('dsh.usage.excluded_attempts', state.excluded);
     state.rootSpan.end(timeMs);
@@ -411,7 +427,7 @@ export class DshTraceBridge {
     let size = 0;
     for (const state of this.turns.values()) {
       size += Buffer.byteLength(state.lastUserText ?? '') + Buffer.byteLength(state.lastAssistantText ?? '');
-      for (const call of state.pendingToolCalls.values()) size += Buffer.byteLength(call.arguments);
+      for (const call of state.pendingToolCalls.values()) size += Buffer.byteLength(call.arguments ?? '');
     }
     return size;
   }
@@ -427,10 +443,15 @@ export class DshTraceBridge {
     return true;
   }
 
+  private excludeUnsettled(state: TurnState): void {
+    state.excluded += state.stepStartTimes.size;
+    state.stepStartTimes.clear();
+  }
+
   private finishPending(state: TurnState, time: number): void {
     for (const pending of state.pendingToolCalls.values()) {
-      this.markIncomplete(state);
-      if (!this.admitChild(state)) break;
+      if (!this.admitChild(state)) continue;
+      state.rootSpan.setAttribute('dsh.trace.incomplete', true);
       const span = this.runtime.tracer.startSpan(pending.name, {
         startTime: pending.startTimeMs,
         attributes: { 'traceroot.span.type': 'TOOL', 'dsh.trace.incomplete': true },
@@ -442,7 +463,8 @@ export class DshTraceBridge {
   }
 
   private closeIncomplete(state: TurnState, time: number): void {
-    this.markIncomplete(state);
+    state.rootSpan.setAttribute('dsh.trace.incomplete', true);
+    this.excludeUnsettled(state);
     this.finishPending(state, time);
     state.rootSpan.setAttribute('dsh.usage.excluded_attempts', state.excluded);
     state.rootSpan.setStatus({ code: SpanStatusCode.ERROR });

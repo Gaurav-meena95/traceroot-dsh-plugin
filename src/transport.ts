@@ -1,5 +1,5 @@
-import { request as httpRequest, Agent as HttpAgent } from 'node:http';
-import { request as httpsRequest, Agent as HttpsAgent } from 'node:https';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { gzipSync } from 'node:zlib';
 import { ExportResultCode, type ExportResult } from '@opentelemetry/core';
 import { ProtobufTraceSerializer } from '@opentelemetry/otlp-transformer';
@@ -13,15 +13,17 @@ export class BoundedExporter implements SpanExporter {
   private tail = Promise.resolve();
   private queued = 0;
   private reserved = 0;
+  private dropped = 0;
+  private failed = 0;
+  private reported = false;
   private activeCancel?: () => void;
   private lastWarning = 0;
-  private readonly httpAgent = new HttpAgent({ keepAlive: false, maxSockets: 1 });
-  private readonly httpsAgent = new HttpsAgent({ keepAlive: false, maxSockets: 1 });
 
   constructor(private readonly config: ResolvedConfig) {}
 
   reserve(): boolean {
     if (this.stopped || this.reserved >= 1024) {
+      this.dropped++;
       this.warn();
       return false;
     }
@@ -32,6 +34,7 @@ export class BoundedExporter implements SpanExporter {
   export(spans: ReadableSpan[], callback: (result: ExportResult) => void): void {
     if (this.stopped || this.queued + spans.length > 1024) {
       this.reserved = Math.max(0, this.reserved - spans.length);
+      this.dropped += spans.length;
       this.fail(callback);
       return;
     }
@@ -43,6 +46,7 @@ export class BoundedExporter implements SpanExporter {
         await this.sendBatch(spans, deadline);
         callback({ code: ExportResultCode.SUCCESS });
       } catch {
+        this.failed += spans.length;
         this.fail(callback);
       } finally {
         this.queued -= spans.length;
@@ -78,20 +82,22 @@ export class BoundedExporter implements SpanExporter {
     const url = new URL(this.config.otlpEndpoint);
     await new Promise<void>((resolve, reject) => {
       const secure = url.protocol === 'https:';
+      let accepted = false;
       const req = (secure ? httpsRequest : httpRequest)(url, {
         method: 'POST',
-        agent: secure ? this.httpsAgent : this.httpAgent,
+        agent: false,
         headers: {
           Authorization: `Bearer ${this.config.apiKey}`,
           'Content-Type': 'application/x-protobuf',
           'Content-Encoding': 'gzip',
           'Content-Length': body.length,
+          Connection: 'close',
         },
       }, response => {
         response.resume();
         response.once('error', reject);
         response.once('end', () => {
-          if (response.statusCode && response.statusCode >= 200 && response.statusCode < 300) resolve();
+          if (response.statusCode && response.statusCode >= 200 && response.statusCode < 300) accepted = true;
           else reject(new Error('export_rejected'));
         });
       });
@@ -99,7 +105,12 @@ export class BoundedExporter implements SpanExporter {
       const cancel = () => req.destroy(new Error('export_stopped'));
       this.activeCancel = cancel;
       req.once('error', reject);
-      req.once('close', () => { clearTimeout(timer); if (this.activeCancel === cancel) this.activeCancel = undefined; });
+      req.once('close', () => {
+        clearTimeout(timer);
+        if (this.activeCancel === cancel) this.activeCancel = undefined;
+        if (accepted) resolve();
+        else reject(new Error('export_closed'));
+      });
       req.end(body);
     });
   }
@@ -107,8 +118,10 @@ export class BoundedExporter implements SpanExporter {
   async shutdown(): Promise<void> {
     this.stopped = true;
     this.activeCancel?.();
-    this.httpAgent.destroy();
-    this.httpsAgent.destroy();
     await this.tail;
+    if (!this.reported && (this.dropped || this.failed || this.reserved)) {
+      this.reported = true;
+      console.warn(`[traceroot] export_summary dropped=${this.dropped} failed_or_uncertain=${this.failed + this.reserved}`);
+    }
   }
 }
