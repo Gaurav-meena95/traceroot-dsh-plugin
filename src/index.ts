@@ -13,9 +13,9 @@ export type { CordisContext, DshSession, DshSessionEvent, PluginConfig } from '.
 export function apply(ctx: CordisContext, config: PluginConfig = {}): void {
   const resolved = resolveConfig(config);
   if (!resolved.enabled) {
-    if (config.enabled !== false && !resolved.apiKey) {
+    if (config.enabled !== false && resolved.warning) {
       const msg =
-        '[traceroot] TRACEROOT_API_KEY is not set; DeepSeek Harness tracing is disabled.';
+        `[traceroot] tracing disabled: ${resolved.warning}`;
       if (ctx.logger) {
         ctx.logger.warn(msg);
       } else {
@@ -25,13 +25,20 @@ export function apply(ctx: CordisContext, config: PluginConfig = {}): void {
     return;
   }
 
+  let lastCaptureWarning = 0;
+  const warnCapture = () => {
+    if (Date.now() - lastCaptureWarning >= 60000) {
+      lastCaptureWarning = Date.now();
+      console.warn('[traceroot] capture_failed');
+    }
+  };
   const runtime = createOtelRuntime(resolved);
-  const bridge = new DshTraceBridge(runtime);
+  const bridge = new DshTraceBridge(runtime, resolved.captureContent);
 
   ctx.on(
     'session/event',
     (session, event) => {
-      bridge.onSessionEvent(session, event);
+      try { bridge.onSessionEvent(session, event); } catch { warnCapture(); }
     },
     { global: true },
   );
@@ -39,7 +46,7 @@ export function apply(ctx: CordisContext, config: PluginConfig = {}): void {
   ctx.on(
     'session/disposed',
     (session) => {
-      bridge.onSessionDisposed(session);
+      try { bridge.onSessionDisposed(session); } catch { warnCapture(); }
     },
     { global: true },
   );

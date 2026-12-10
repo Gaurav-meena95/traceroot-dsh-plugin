@@ -13,10 +13,10 @@ import type { CordisContext, DshSession, DshSessionEvent } from '../src/types.js
 function makeBridge() {
   const exporter = new InMemorySpanExporter();
   const runtime = createOtelRuntime(
-    resolveConfig({ apiKey: 'test-key', hostUrl: 'https://app.traceroot.ai' }),
+    resolveConfig({}, { TRACEROOT_API_KEY: 'test-key' }),
     new SimpleSpanProcessor(exporter),
   );
-  const bridge = new DshTraceBridge(runtime);
+  const bridge = new DshTraceBridge(runtime, true);
   return { exporter, bridge };
 }
 
@@ -33,7 +33,7 @@ test('multi-turn session emits one trace per turn under the same session ID with
       seq: 2,
       time: 2005,
       type: 'user/message',
-      data: { role: 'user', content: [{ type: 'text', text: 'Check package.json' }] },
+      data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Check package.json' }] },
     },
     {
       seq: 3,
@@ -50,7 +50,7 @@ test('multi-turn session emits one trace per turn under the same session ID with
         turn: 1,
         step: 1,
         message: { role: 'assistant', content: [{ type: 'text', text: 'Reading package.json...' }] },
-        usage: { inputTokens: 120, outputTokens: 25, cacheReadTokens: 40 },
+        usage: { inputTokens: 120, outputTokens: 25, cacheReadTokens: 40, cacheWriteTokens: 0 },
       },
     },
     {
@@ -86,7 +86,7 @@ test('multi-turn session emits one trace per turn under the same session ID with
       seq: 10,
       time: 3010,
       type: 'user/message',
-      data: { role: 'user', content: [{ type: 'text', text: 'Run failing command' }] },
+      data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Run failing command' }] },
     },
     { seq: 11, time: 3020, type: 'step/start', data: { turn: 2, step: 1 } },
     {
@@ -147,7 +147,7 @@ test('multi-turn session emits one trace per turn under the same session ID with
 
   assert.equal(toolSpans[1].attributes['gen_ai.tool.name'], 'bash');
   assert.equal(toolSpans[1].status.code, SpanStatusCode.ERROR);
-  assert.equal(toolSpans[1].status.message, 'Non-zero exit code');
+  assert.equal(toolSpans[1].status.message, 'Tool execution failed');
 });
 
 test('missing API key logs a warning and does not register listeners or throw', () => {
@@ -180,16 +180,17 @@ test('missing API key logs a warning and does not register listeners or throw', 
   }
 });
 
-test('resolveConfig prefers explicit config over env and normalizes hostUrl', () => {
-  const resolved = resolveConfig(
-    { apiKey: 'cfg-key', hostUrl: 'https://self-hosted.example.com/' },
-    { TRACEROOT_API_KEY: 'env-key', TRACEROOT_HOST_URL: 'https://ignored.example.com' },
-  );
+test('trusted env config rejects overrides and unsafe destinations', () => {
+  const env = { TRACEROOT_API_KEY: 'env-key', TRACEROOT_HOST_URL: 'https://self-hosted.example.com/' };
+  const resolved = resolveConfig({}, env);
   assert.equal(resolved.enabled, true);
-  assert.equal(resolved.apiKey, 'cfg-key');
   assert.equal(resolved.otlpEndpoint, 'https://self-hosted.example.com/api/v1/public/traces');
+  assert.equal(resolveConfig({ apiKey: 'override' }, env).enabled, false);
+  assert.equal(resolveConfig({ hostUrl: 'https://other.example' }, env).enabled, false);
+  for (const host of ['http://example.com', 'https://user@example.com', 'https://example.com/path', 'https://example.com/?x=1']) {
+    assert.equal(resolveConfig({}, { ...env, TRACEROOT_HOST_URL: host }).enabled, false);
+  }
 });
-
 test('package.json and cordis.patch.yml declare valid dsh bundle metadata', () => {
   const root = join(import.meta.dirname, '..', '..');
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as {
@@ -201,4 +202,67 @@ test('package.json and cordis.patch.yml declare valid dsh bundle metadata', () =
 
   const patch = readFileSync(join(root, 'cordis.patch.yml'), 'utf8');
   assert.match(patch, /@traceroot-ai\/deepseek-harness/);
+});
+
+test('failed settlement reports final usage once, excludes incomplete retry accounting', () => {
+  const { exporter, bridge } = makeBridge();
+  const session = { id: 'retry' };
+  let seq = 0;
+  const emit = (type: string, data: Record<string, unknown>) =>
+    bridge.onSessionEvent(session, { seq: seq++, time: Date.now(), type, data });
+  emit('turn/start', { turn: 1 });
+  emit('request/header', { header: { config: { model: 'deepseek-chat', provider: 'deepseek' } } });
+  emit('step/start', { turn: 1, step: 1 });
+  const usage = (inputTokens: number) => ({ type: 'chunk', chunk: { type: 'usage', usage: { inputTokens, outputTokens: 1, cacheReadTokens: 2, cacheWriteTokens: 0 } } });
+  emit('assistant/attempt', { turn: 1, step: 1, stream: [usage(4), usage(8)] });
+  emit('llm/retry-started', { turn: 1, step: 1 });
+  emit('assistant/message', { turn: 1, step: 1, usage: { inputTokens: 10, outputTokens: 7, cacheReadTokens: 40, cacheWriteTokens: 5 } });
+  emit('step/start', { turn: 1, step: 2 });
+  emit('assistant/attempt', { turn: 1, step: 2, stream: [] });
+  emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  const spans = exporter.getFinishedSpans();
+  assert.equal(spans.length, 4);
+  assert.equal(spans[0].attributes['gen_ai.usage.input_tokens'], 8);
+  assert.equal(spans[0].attributes['traceroot.llm.usage.input_is_net'], true);
+  assert.equal(spans[1].attributes['gen_ai.usage.input_tokens'], 10);
+  assert.equal(spans[2].attributes['gen_ai.request.model'], undefined);
+  assert.equal(spans[2].attributes['dsh.usage.status'], 'unknown');
+  assert.equal(spans[3].attributes['dsh.usage.excluded_attempts'], 1);
+});
+
+test('active session cap, inherited history and child session exclusion', async () => {
+  const { exporter, bridge } = makeBridge();
+  const start = { seq: 1, time: 100, type: 'turn/start', data: { turn: 1 } };
+  bridge.onSessionEvent({ id: 'history', firstLiveSeq: 2 }, start);
+  bridge.onSessionEvent({ id: 'child', header: { origin: 'subagent' } }, start);
+  for (let i = 0; i < 33; i++) {
+    bridge.onSessionEvent({ id: `session-${i}` }, start);
+    bridge.onSessionEvent({ id: `session-${i}` }, start);
+  }
+  for (let i = 0; i < 33; i++) {
+    bridge.onSessionDisposed({ id: `session-${i}` });
+  }
+  assert.equal(exporter.getFinishedSpans().length, 32);
+  assert.ok(exporter.getFinishedSpans().every(span => span.attributes['dsh.trace.incomplete'] === true));
+  await bridge.shutdown();
+});
+
+test('default content does not export user, reasoning, tool or raw error content', () => {
+  const exporter = new InMemorySpanExporter();
+  const runtime = createOtelRuntime(resolveConfig({}, { TRACEROOT_API_KEY: 'fixture-only' }), new SimpleSpanProcessor(exporter));
+  const bridge = new DshTraceBridge(runtime);
+  const session = { id: 'privacy' };
+  let seq = 0;
+  const emit = (type: string, data: Record<string, unknown>) =>
+    bridge.onSessionEvent(session, { seq: seq++, time: Date.now(), type, data });
+  emit('turn/start', { turn: 1 });
+  emit('user/message', { source: { kind: 'user' }, content: 'private-sentinel' });
+  emit('assistant/message', { turn: 1, step: 1, message: { source: { model: 'deepseek-chat' }, content: [{ type: 'reasoning', text: 'private-sentinel' }] }, usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 } });
+  emit('tool/call', { turn: 1, callId: 'call', name: 'read', arguments: 'private-sentinel' });
+  emit('tool/result', { turn: 1, message: { toolCallId: 'call', isError: true, content: 'private-sentinel' }, error: { reason: 'private-sentinel' } });
+  emit('turn/end', { turn: 1, reason: { kind: 'error', error: { message: 'private-sentinel' } } });
+  assert.equal(exporter.getFinishedSpans().length, 3);
+  for (const span of exporter.getFinishedSpans()) {
+    assert.doesNotMatch(JSON.stringify({ attributes: span.attributes, status: span.status }), /private-sentinel/);
+  }
 });

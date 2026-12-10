@@ -1,9 +1,9 @@
 /** Minimal structural types matching DeepSeek Harness (dsh) Cordis events & config. */
 
 export interface PluginConfig {
-  /** TraceRoot API key; falls back to TRACEROOT_API_KEY env var. */
+  /** Rejected legacy configuration field. Use TRACEROOT_API_KEY. */
   apiKey?: string;
-  /** TraceRoot base URL; falls back to TRACEROOT_HOST_URL or https://app.traceroot.ai. */
+  /** Rejected legacy configuration field. Use TRACEROOT_HOST_URL. */
   hostUrl?: string;
   /** Deployment environment tag; falls back to TRACEROOT_ENVIRONMENT. */
   environment?: string;
@@ -35,6 +35,8 @@ export interface CordisContext {
 
 export interface DshSession {
   readonly id: string;
+  readonly header?: { origin?: string };
+  readonly firstLiveSeq?: number;
   readonly inheritedEventCount?: number;
 }
 

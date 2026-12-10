@@ -1,5 +1,5 @@
 import {
-  context,
+  ROOT_CONTEXT,
   SpanStatusCode,
   trace,
   type Context as OtelContext,
@@ -18,10 +18,16 @@ interface PendingToolCall {
 }
 
 interface TurnState {
+  sessionId: string;
   turn: number;
   rootSpan: Span;
   rootContext: OtelContext;
   hasInput: boolean;
+  lastSeq: number;
+  attempts: number;
+  children: number;
+  excluded: number;
+  dropped: number;
   lastUserText?: string;
   lastAssistantText?: string;
   model?: string;
@@ -30,11 +36,15 @@ interface TurnState {
   pendingToolCalls: Map<string, PendingToolCall>;
 }
 
-const MAX_ATTR_CHARS = 20_000;
+const MAX_ATTR_BYTES = 4096;
+const MAX_SESSIONS = 32;
+const MAX_ATTEMPTS = 128;
+const MAX_CHILDREN = 512;
 
 function truncate(value: string): string {
-  if (value.length <= MAX_ATTR_CHARS) return value;
-  return `${value.slice(0, MAX_ATTR_CHARS)}...[truncated]`;
+  const bytes = Buffer.from(value.slice(0, MAX_ATTR_BYTES));
+  if (bytes.length <= MAX_ATTR_BYTES) return bytes.toString();
+  return new TextDecoder().decode(bytes.subarray(0, MAX_ATTR_BYTES), { stream: true });
 }
 
 function extractMessageText(message: unknown): string | undefined {
@@ -46,40 +56,70 @@ function extractMessageText(message: unknown): string | undefined {
   const parts: string[] = [];
   for (const block of content as ContentBlock[]) {
     if (!block || typeof block !== 'object') continue;
-    if ((block.type === 'text' || block.type === 'reasoning') && typeof block.text === 'string') {
-      parts.push(block.text);
+    if (block.type === 'text' && typeof block.text === 'string') {
+      parts.push(truncate(block.text));
+      if (parts.join('').length >= MAX_ATTR_BYTES) break;
     }
   }
   return parts.length > 0 ? parts.join('\n') : undefined;
 }
 
-function isTokenUsage(value: unknown): value is TokenUsage {
-  if (!value || typeof value !== 'object') return false;
-  const v = value as Record<string, unknown>;
-  return typeof v.inputTokens === 'number' && typeof v.outputTokens === 'number';
+function usageFrom(data: Record<string, unknown>): TokenUsage | undefined {
+  let sample = data.usage;
+  if (sample === undefined && Array.isArray(data.stream)) {
+    for (let i = data.stream.length - 1; i >= Math.max(0, data.stream.length - 16384); i--) {
+      const record = data.stream[i];
+      if (record?.type === 'chunk' && record.chunk?.type === 'usage') {
+        sample = record.chunk.usage;
+        break;
+      }
+    }
+  }
+  if (!sample || typeof sample !== 'object') return;
+  const u = sample as TokenUsage;
+  const count = (n: unknown): n is number => Number.isSafeInteger(n) && Number(n) >= 0;
+  if (!count(u.inputTokens) || !count(u.outputTokens)) return;
+  for (const n of [u.cacheReadTokens, u.cacheWriteTokens, u.reasoningTokens, u.totalTokens]) {
+    if (n !== undefined && !count(n)) return;
+  }
+  const total = u.inputTokens + u.outputTokens + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0);
+  if (!count(total) || (u.totalTokens !== undefined && u.totalTokens !== total) ||
+      ((u.cacheReadTokens === undefined || u.cacheWriteTokens === undefined) && u.totalTokens !== total) ||
+      (u.reasoningTokens ?? 0) > u.outputTokens) return;
+  return u;
 }
 
 function sessionKey(sessionId: string, turn: number): string {
-  return `${sessionId}:${turn}`;
+  return JSON.stringify([sessionId, turn]);
 }
 
 export class DshTraceBridge {
   private readonly runtime: OtelRuntime;
   private readonly turns = new Map<string, TurnState>();
-  private readonly sessionModels = new Map<string, { model?: string; provider?: string }>();
+  private stopped = false;
+  private flushPending = false;
+  private lastFlushWarning = 0;
+  private lastAdmissionWarning = 0;
+  private readonly captureContent: boolean;
 
-  constructor(runtime: OtelRuntime) {
+  constructor(runtime: OtelRuntime, captureContent = false) {
     this.runtime = runtime;
+    this.captureContent = captureContent;
   }
 
   onSessionEvent(session: DshSession, event: DshSessionEvent): void {
-    const inheritedCount = session.inheritedEventCount ?? 0;
+    if (this.stopped || session.header?.origin || Buffer.byteLength(session.id) > 256) return;
+    const inheritedCount = Math.max(session.inheritedEventCount ?? 0, session.firstLiveSeq ?? 0);
     if (event.seq < inheritedCount) return;
+    const existing = this.getLatestTurn(session.id);
+    if (existing && event.seq <= existing.lastSeq) return;
+    if (existing) existing.lastSeq = event.seq;
 
     const data = event.data ?? {};
     switch (event.type) {
       case 'turn/start':
         this.handleTurnStart(session.id, event.time, data);
+        { const state = this.getLatestTurn(session.id); if (state) state.lastSeq = event.seq; }
         break;
       case 'user/message':
         this.handleUserMessage(session.id, data);
@@ -87,11 +127,18 @@ export class DshTraceBridge {
       case 'request/header':
         this.handleRequestHeader(session.id, data);
         break;
+      case 'llm/retry-started':
       case 'step/start':
         this.handleStepStart(session.id, event.time, data);
         break;
+      case 'step/end': {
+        const state = this.getLatestTurn(session.id, data.turn);
+        if (state) state.stepStartTimes.clear();
+        break;
+      }
+      case 'assistant/attempt':
       case 'assistant/message':
-        this.handleAssistantMessage(session.id, event.time, data);
+        this.handleAssistantMessage(session.id, event.time, data, event.type === 'assistant/attempt');
         break;
       case 'tool/call':
         this.handleToolCall(session.id, event.time, data);
@@ -108,24 +155,24 @@ export class DshTraceBridge {
   }
 
   onSessionDisposed(session: DshSession): void {
-    const prefix = `${session.id}:`;
     const now = Date.now();
     for (const [key, state] of this.turns.entries()) {
-      if (key.startsWith(prefix)) {
-        state.rootSpan.end(now);
+      if (state.sessionId === session.id) {
+        this.closeIncomplete(state, now);
         this.turns.delete(key);
       }
     }
-    this.sessionModels.delete(session.id);
+
   }
 
   async shutdown(): Promise<void> {
+    this.stopped = true;
     const now = Date.now();
     for (const state of this.turns.values()) {
-      state.rootSpan.end(now);
+      this.closeIncomplete(state, now);
     }
     this.turns.clear();
-    this.sessionModels.clear();
+
     await this.runtime.shutdown();
   }
 
@@ -133,21 +180,22 @@ export class DshTraceBridge {
     if (typeof turnNum === 'number') {
       return this.turns.get(sessionKey(sessionId, turnNum));
     }
-    const prefix = `${sessionId}:`;
-    let latest: TurnState | undefined;
-    for (const [key, state] of this.turns.entries()) {
-      if (key.startsWith(prefix)) latest = state;
+    for (const state of this.turns.values()) {
+      if (state.sessionId === sessionId) return state;
     }
-    return latest;
+    return undefined;
   }
 
   private handleTurnStart(sessionId: string, timeMs: number, data: Record<string, unknown>): void {
     const turn = typeof data.turn === 'number' ? data.turn : 0;
     const key = sessionKey(sessionId, turn);
-    const existing = this.turns.get(key);
-    if (existing) {
-      existing.rootSpan.end(timeMs);
-      this.turns.delete(key);
+    if (this.getLatestTurn(sessionId)) return;
+    if (this.turns.size >= MAX_SESSIONS) {
+      if (Date.now() - this.lastAdmissionWarning >= 60000) {
+        this.lastAdmissionWarning = Date.now();
+        console.warn('[traceroot] session_capacity');
+      }
+      return;
     }
 
     const rootSpan = this.runtime.tracer.startSpan('dsh.turn', {
@@ -157,17 +205,16 @@ export class DshTraceBridge {
         'traceroot.trace.session_id': sessionId,
         'dsh.turn': turn,
       },
-    });
-    const rootContext = trace.setSpan(context.active(), rootSpan);
-    const cachedModel = this.sessionModels.get(sessionId);
+    }, ROOT_CONTEXT);
+    const rootContext = trace.setSpan(ROOT_CONTEXT, rootSpan);
 
     this.turns.set(key, {
+      sessionId,
       turn,
       rootSpan,
       rootContext,
       hasInput: false,
-      model: cachedModel?.model,
-      provider: cachedModel?.provider,
+      lastSeq: -1, attempts: 0, children: 0, excluded: 0, dropped: 0,
       stepStartTimes: new Map(),
       pendingToolCalls: new Map(),
     });
@@ -176,9 +223,11 @@ export class DshTraceBridge {
   private handleUserMessage(sessionId: string, data: Record<string, unknown>): void {
     const state = this.getLatestTurn(sessionId, data.turn);
     if (!state) return;
+    if (!this.captureContent || state.hasInput || (data.source as { kind?: string } | undefined)?.kind !== 'user') return;
+    if (this.retainedBytes() > 2 * 1024 * 1024 - MAX_ATTR_BYTES) { this.markIncomplete(state); return; }
     const text = extractMessageText(data);
     if (text === undefined) return;
-    state.lastUserText = text;
+    state.lastUserText = truncate(text);
     if (!state.hasInput) {
       state.rootSpan.setAttribute('traceroot.span.input', truncate(text));
       state.hasInput = true;
@@ -191,17 +240,18 @@ export class DshTraceBridge {
     const provider = typeof header?.config?.provider === 'string' ? header.config.provider : undefined;
     if (!model && !provider) return;
 
-    this.sessionModels.set(sessionId, { model, provider });
+
     const state = this.getLatestTurn(sessionId);
     if (state) {
-      if (model) state.model = model;
-      if (provider) state.provider = provider;
+      state.model = model && Buffer.byteLength(model) <= 256 ? model : undefined;
+      state.provider = provider && Buffer.byteLength(provider) <= 256 ? provider : undefined;
     }
   }
 
   private handleStepStart(sessionId: string, timeMs: number, data: Record<string, unknown>): void {
     const state = this.getLatestTurn(sessionId, data.turn);
     if (!state || typeof data.step !== 'number') return;
+    state.stepStartTimes.clear();
     state.stepStartTimes.set(data.step, timeMs);
   }
 
@@ -209,45 +259,56 @@ export class DshTraceBridge {
     sessionId: string,
     timeMs: number,
     data: Record<string, unknown>,
+    failed = false,
   ): void {
     const state = this.getLatestTurn(sessionId, data.turn);
     if (!state) return;
 
     const step = typeof data.step === 'number' ? data.step : 0;
     const startTimeMs = state.stepStartTimes.get(step) ?? timeMs;
-    const outputText = extractMessageText(data.message);
-    if (outputText !== undefined) {
-      state.lastAssistantText = outputText;
+    if (state.attempts >= MAX_ATTEMPTS || !this.admitChild(state)) { this.markIncomplete(state); state.excluded++; return; }
+    state.attempts++;
+    const outputText = this.captureContent && !failed ? extractMessageText(data.message) : undefined;
+    if (outputText !== undefined && this.retainedBytes() <= 2 * 1024 * 1024 - MAX_ATTR_BYTES) {
+      state.lastAssistantText = truncate(outputText);
+    } else if (outputText !== undefined) {
+      this.markIncomplete(state);
     }
 
-    const attrs: Record<string, string | number> = {
+    const attrs: Record<string, string | number | boolean> = {
       'traceroot.span.type': 'LLM',
       'traceroot.trace.session_id': sessionId,
       'dsh.turn': state.turn,
       'dsh.step': step,
     };
-    if (state.model) attrs['gen_ai.request.model'] = state.model;
-    if (state.provider) attrs['gen_ai.system'] = state.provider;
-    if (state.lastUserText !== undefined) attrs['traceroot.span.input'] = truncate(state.lastUserText);
-    if (outputText !== undefined) attrs['traceroot.span.output'] = truncate(outputText);
-
-    if (isTokenUsage(data.usage)) {
-      attrs['gen_ai.usage.input_tokens'] = data.usage.inputTokens;
-      attrs['gen_ai.usage.output_tokens'] = data.usage.outputTokens;
-      if (typeof data.usage.cacheReadTokens === 'number') {
-        attrs['gen_ai.usage.cache_read.input_tokens'] = data.usage.cacheReadTokens;
-      }
-      if (typeof data.usage.cacheWriteTokens === 'number') {
-        attrs['gen_ai.usage.cache_creation.input_tokens'] = data.usage.cacheWriteTokens;
-      }
+    const source = (data.message as { source?: { model?: string; provider?: string } } | undefined)?.source;
+    const model = source?.model ?? state.model;
+    const provider = source?.provider ?? state.provider;
+    const usage = usageFrom(data);
+    if (usage && model && Buffer.byteLength(model) <= 256) {
+      attrs['gen_ai.request.model'] = model;
+      if (provider && Buffer.byteLength(provider) <= 256) attrs['gen_ai.system'] = provider;
+      attrs['traceroot.llm.usage.input_is_net'] = true;
+      attrs['gen_ai.usage.input_tokens'] = usage.inputTokens;
+      attrs['gen_ai.usage.output_tokens'] = usage.outputTokens;
+      attrs['gen_ai.usage.cache_read.input_tokens'] = usage.cacheReadTokens ?? 0;
+      attrs['gen_ai.usage.cache_creation.input_tokens'] = usage.cacheWriteTokens ?? 0;
+      if (usage.reasoningTokens !== undefined) attrs['gen_ai.usage.reasoning_tokens'] = usage.reasoningTokens;
+      if (state.lastUserText !== undefined) attrs['traceroot.span.input'] = truncate(state.lastUserText);
+      if (outputText !== undefined) attrs['traceroot.span.output'] = truncate(outputText);
+    } else {
+      state.excluded++;
+      attrs['dsh.usage.status'] = 'unknown';
+      attrs['dsh.usage.reason'] = usage ? 'missing_route' : 'incomplete_sample';
+      if (model && Buffer.byteLength(model) <= 256) attrs['dsh.model'] = model;
     }
-
-    const spanName = state.model ? `llm.${state.model}` : 'dsh.llm';
+    const spanName = model && Buffer.byteLength(model) <= 256 ? `llm.${model}` : 'dsh.llm';
     const llmSpan = this.runtime.tracer.startSpan(
       spanName,
       { startTime: startTimeMs, attributes: attrs },
       state.rootContext,
     );
+    if (failed || data.interrupted === true) llmSpan.setStatus({ code: SpanStatusCode.ERROR });
     llmSpan.end(Math.max(timeMs, startTimeMs));
   }
 
@@ -256,12 +317,15 @@ export class DshTraceBridge {
     if (!state) return;
     const callId = typeof data.callId === 'string' ? data.callId : undefined;
     const name = typeof data.name === 'string' ? data.name : 'unknown_tool';
-    if (!callId) return;
+    if (!callId || Buffer.byteLength(callId) > 256 || Buffer.byteLength(name) > 256) return;
+    if (state.pendingToolCalls.has(callId)) return;
+    if (state.pendingToolCalls.size >= 128) { this.markIncomplete(state); return; }
+    if (this.captureContent && this.retainedBytes() > 2 * 1024 * 1024 - MAX_ATTR_BYTES) this.markIncomplete(state);
 
     state.pendingToolCalls.set(callId, {
       callId,
       name,
-      arguments: typeof data.arguments === 'string' ? data.arguments : JSON.stringify(data.arguments ?? {}),
+      arguments: this.captureContent && typeof data.arguments === 'string' && this.retainedBytes() < 2 * 1024 * 1024 - MAX_ATTR_BYTES ? truncate(data.arguments) : '',
       startTimeMs: timeMs,
       turn: state.turn,
       step: typeof data.step === 'number' ? data.step : 0,
@@ -277,18 +341,20 @@ export class DshTraceBridge {
     const pending = callId ? state.pendingToolCalls.get(callId) : undefined;
     if (callId) state.pendingToolCalls.delete(callId);
 
+    if (!pending) { this.markIncomplete(state); return; }
+    if (!this.admitChild(state)) return;
     const toolName = pending?.name ?? 'dsh.tool';
     const startTimeMs = pending?.startTimeMs ?? timeMs;
-    const resultText = extractMessageText(msg);
+    const resultText = this.captureContent ? extractMessageText(msg) : undefined;
 
-    const attrs: Record<string, string | number> = {
+    const attrs: Record<string, string | number | boolean> = {
       'traceroot.span.type': 'TOOL',
       'traceroot.trace.session_id': sessionId,
       'gen_ai.tool.name': toolName,
       'dsh.turn': state.turn,
     };
     if (pending) {
-      attrs['gen_ai.tool.call.arguments'] = truncate(pending.arguments);
+      if (this.captureContent) attrs['gen_ai.tool.call.arguments'] = pending.arguments;
       attrs['dsh.step'] = pending.step;
     }
     if (resultText !== undefined) {
@@ -305,7 +371,7 @@ export class DshTraceBridge {
     if (msg?.isError === true || err !== undefined) {
       toolSpan.setStatus({
         code: SpanStatusCode.ERROR,
-        message: typeof err?.reason === 'string' ? err.reason : 'Tool execution failed',
+        message: 'Tool execution failed',
       });
     }
     toolSpan.end(Math.max(timeMs, startTimeMs));
@@ -320,18 +386,67 @@ export class DshTraceBridge {
     }
 
     const reason = data.reason as { kind?: unknown; error?: { message?: unknown } } | undefined;
-    if (reason?.kind === 'error' || reason?.kind === 'blocked') {
+    if (reason?.kind === 'error' || reason?.kind === 'blocked' || reason?.kind === 'aborted') {
       state.rootSpan.setStatus({
         code: SpanStatusCode.ERROR,
-        message:
-          typeof reason.error?.message === 'string'
-            ? reason.error.message
-            : `Turn ended with ${String(reason.kind)}`,
+        message: 'Turn incomplete',
       });
     }
 
+    this.finishPending(state, timeMs);
+    state.rootSpan.setAttribute('dsh.usage.excluded_attempts', state.excluded);
     state.rootSpan.end(timeMs);
     this.turns.delete(sessionKey(sessionId, state.turn));
-    void this.runtime.forceFlush().catch(() => {});
+    if (!this.flushPending) {
+      this.flushPending = true;
+      void this.runtime.forceFlush().catch(() => {
+        if (Date.now() - this.lastFlushWarning >= 60000) {
+          this.lastFlushWarning = Date.now();
+          console.warn('[traceroot] flush_failed');
+        }
+      }).finally(() => { this.flushPending = false; });
+    }
   }
+  private retainedBytes(): number {
+    let size = 0;
+    for (const state of this.turns.values()) {
+      size += Buffer.byteLength(state.lastUserText ?? '') + Buffer.byteLength(state.lastAssistantText ?? '');
+      for (const call of state.pendingToolCalls.values()) size += Buffer.byteLength(call.arguments);
+    }
+    return size;
+  }
+
+  private markIncomplete(state: TurnState): void {
+    state.rootSpan.setAttribute('dsh.trace.incomplete', true);
+    state.rootSpan.setAttribute('dsh.trace.dropped_events', ++state.dropped);
+  }
+
+  private admitChild(state: TurnState): boolean {
+    if (state.children >= MAX_CHILDREN) { this.markIncomplete(state); return false; }
+    state.children++;
+    return true;
+  }
+
+  private finishPending(state: TurnState, time: number): void {
+    for (const pending of state.pendingToolCalls.values()) {
+      this.markIncomplete(state);
+      if (!this.admitChild(state)) break;
+      const span = this.runtime.tracer.startSpan(pending.name, {
+        startTime: pending.startTimeMs,
+        attributes: { 'traceroot.span.type': 'TOOL', 'dsh.trace.incomplete': true },
+      }, state.rootContext);
+      span.setStatus({ code: SpanStatusCode.ERROR });
+      span.end(Math.max(time, pending.startTimeMs));
+    }
+    state.pendingToolCalls.clear();
+  }
+
+  private closeIncomplete(state: TurnState, time: number): void {
+    this.markIncomplete(state);
+    this.finishPending(state, time);
+    state.rootSpan.setAttribute('dsh.usage.excluded_attempts', state.excluded);
+    state.rootSpan.setStatus({ code: SpanStatusCode.ERROR });
+    state.rootSpan.end(time);
+  }
+
 }
