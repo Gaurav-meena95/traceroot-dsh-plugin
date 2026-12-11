@@ -181,6 +181,7 @@ test('oversized batches are split below the encoded payload ceiling', async () =
     }).end();
     await runtime.shutdown();
     assert.ok(payloadSizes.length > 1);
+    assert.equal(payloadSizes.length, 2);
     assert.ok(payloadSizes.every(size => size <= 256 * 1024));
   } finally {
     source.closeAllConnections();

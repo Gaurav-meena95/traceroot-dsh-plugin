@@ -62,7 +62,7 @@ export function createOtelRuntime(
         console.warn('[traceroot] shutdown_failed');
       } finally {
         clearTimeout(timer);
-        await exporter.shutdown();
+        await exporter.abort();
       }
     },
   };

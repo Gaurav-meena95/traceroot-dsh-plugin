@@ -116,6 +116,13 @@ export class BoundedExporter implements SpanExporter {
   }
 
   async shutdown(): Promise<void> {
+    // The processor can finish flushing its buffer while an automatic export
+    // is still in flight. Drain accepted batches before stopping.
+    await this.tail;
+    await this.abort();
+  }
+
+  async abort(): Promise<void> {
     this.stopped = true;
     this.activeCancel?.();
     await this.tail;
