@@ -119,6 +119,7 @@ export class DshTraceBridge {
     switch (event.type) {
       case 'turn/start':
         this.handleTurnStart(session.id, event.time, data);
+        this.handleRequestHeader(session.id, { header: session.requestHeader?.() });
         { const state = this.getLatestTurn(session.id); if (state) state.lastSeq = event.seq; }
         break;
       case 'user/message':
@@ -360,7 +361,8 @@ export class DshTraceBridge {
     if (!this.admitChild(state)) return;
     const toolName = pending?.name ?? 'dsh.tool';
     const startTimeMs = pending?.startTimeMs ?? timeMs;
-    const resultText = this.captureContent ? extractMessageText(msg) : undefined;
+    const errored = msg?.isError === true || data.error !== undefined;
+    const resultText = this.captureContent && !errored ? extractMessageText(msg) : undefined;
 
     const attrs: Record<string, string | number | boolean> = {
       'traceroot.span.type': 'TOOL',
@@ -382,8 +384,7 @@ export class DshTraceBridge {
       state.rootContext,
     );
 
-    const err = data.error as { message?: string; reason?: string } | undefined;
-    if (msg?.isError === true || err !== undefined) {
+    if (errored) {
       toolSpan.setStatus({
         code: SpanStatusCode.ERROR,
         message: 'Tool execution failed',

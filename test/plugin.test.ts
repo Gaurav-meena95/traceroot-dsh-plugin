@@ -320,3 +320,62 @@ test('unsettled model step is excluded once at turn close', () => {
   assert.equal(exporter.getFinishedSpans().length, 1);
   assert.equal(exporter.getFinishedSpans()[0].attributes['dsh.usage.excluded_attempts'], 1);
 });
+
+test('current session route accounts for failed settlements across turns and resume', async () => {
+  const { exporter, bridge } = makeBridge();
+  const header = { config: { model: 'deepseek-chat', provider: 'deepseek' } };
+  const session: DshSession = { id: 'settlement-route', requestHeader: () => header };
+  let seq = 0;
+  const emit = (type: string, data: Record<string, unknown>) => bridge.onSessionEvent(session, {
+    seq: seq++, time: 1000 + seq, type, data,
+  });
+  const usage = { inputTokens: 10, outputTokens: 2, cacheReadTokens: 3, cacheWriteTokens: 0, totalTokens: 15 };
+  for (const turn of [1, 2]) {
+    emit('turn/start', { turn });
+    emit('step/start', { turn, step: 1 });
+    if (turn === 1) emit('request/header', { header });
+    emit('assistant/attempt', { turn, step: 1, stream: [{ type: 'chunk', chunk: { type: 'usage', usage } }] });
+    emit('turn/end', { turn, reason: { kind: 'error' } });
+  }
+  const spans = exporter.getFinishedSpans().filter(s => s.attributes['traceroot.span.type'] === 'LLM');
+  assert.equal(spans.length, 2);
+  for (const span of spans) {
+    assert.equal(span.attributes['gen_ai.request.model'], 'deepseek-chat');
+    assert.equal(span.attributes['gen_ai.usage.input_tokens'], 10);
+    assert.equal(span.attributes['gen_ai.usage.cache_read.input_tokens'], 3);
+    assert.equal(span.status.code, SpanStatusCode.ERROR);
+  }
+  const resumed: DshSession = { id: 'resumed-route', firstLiveSeq: 100, requestHeader: () => header };
+  bridge.onSessionEvent(resumed, { seq: 100, time: 2000, type: 'turn/start', data: { turn: 3 } });
+  bridge.onSessionEvent(resumed, { seq: 101, time: 2001, type: 'assistant/attempt', data: { turn: 3, step: 1, usage } });
+  bridge.onSessionEvent(resumed, { seq: 102, time: 2002, type: 'turn/end', data: { turn: 3 } });
+  assert.equal(exporter.getFinishedSpans().filter(s => s.attributes['gen_ai.usage.input_tokens'] === 10).length, 3);
+  await bridge.shutdown();
+});
+
+test('opt-in capture excludes raw error tool results with either error indicator', async () => {
+  const { exporter, bridge } = makeBridge();
+  const session: DshSession = { id: 'tool-error-privacy' };
+  let seq = 0;
+  const emit = (type: string, data: Record<string, unknown>) => bridge.onSessionEvent(session, {
+    seq: seq++, time: 1000 + seq, type, data,
+  });
+  emit('turn/start', { turn: 1 });
+  for (const [i, indicator] of [{ isError: true }, { error: { message: 'RAW_ERROR_SENTINEL' } }].entries()) {
+    emit('tool/call', { turn: 1, callId: `call-${i}`, name: 'read', arguments: '{"path":"fixture"}' });
+    emit('tool/result', { turn: 1, ...indicator, message: {
+      toolCallId: `call-${i}`, ...('isError' in indicator ? indicator : {}),
+      content: [{ type: 'text', text: 'Error: RAW_ERROR_SENTINEL' }],
+    } });
+  }
+  emit('turn/end', { turn: 1 });
+  const tools = exporter.getFinishedSpans().filter(s => s.attributes['traceroot.span.type'] === 'TOOL');
+  assert.equal(tools.length, 2);
+  for (const span of tools) {
+    assert.equal(span.status.code, SpanStatusCode.ERROR);
+    assert.equal(span.attributes['gen_ai.tool.call.arguments'], '{"path":"fixture"}');
+    assert.equal(span.attributes['gen_ai.tool.call.result'], undefined);
+    assert.doesNotMatch(JSON.stringify({ attributes: span.attributes, status: span.status, events: span.events }), /RAW_ERROR_SENTINEL/);
+  }
+  await bridge.shutdown();
+});

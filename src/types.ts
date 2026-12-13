@@ -38,6 +38,8 @@ export interface DshSession {
   readonly header?: { origin?: string };
   readonly firstLiveSeq?: number;
   readonly inheritedEventCount?: number;
+  /** Current route snapshot, including on a resumed session. */
+  requestHeader?(): { config?: { model?: unknown; provider?: unknown } } | undefined;
 }
 
 export interface ContentBlock {
