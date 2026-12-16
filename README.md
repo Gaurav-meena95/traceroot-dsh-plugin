@@ -10,6 +10,18 @@ Each observed ordinary top-level turn becomes an `AGENT` trace with settled `LLM
 
 Validated target: Linux x86-64, DSH 0.2.3-alpha.4, Node 24.22.3 or 24.23.0, pnpm 12.28.0, headless profile.
 
+### From npm
+
+The initial npm release is pending. Once published, install the package through DSH so its bundled Cordis patch is activated:
+
+```bash
+dsh plugin --profile headless add @traceroot-ai/deepseek-harness@0.1.0 --strict-peer-dependencies --ignore-scripts
+```
+
+Use the source installation below until that version is available.
+
+### From source
+
 From a checkout of this repository, build a local package and install it through the DSH plugin command:
 
 ```bash
@@ -68,7 +80,14 @@ Inherited history, side sessions and subagent sessions are excluded. Ordinary fo
 pnpm run typecheck
 pnpm run build
 pnpm test
+pnpm test:package
 ```
+
+`test:package` builds a tarball, checks its contents, imports it from a clean npm consumer, installs it with the pinned DSH CLI in an isolated headless profile, and runs an npm publication dry-run. It needs network access but no model or ingest credentials. `npm pack` also builds automatically through `prepack`.
+
+For releases, prepare and review a version bump in `package.json` and the installation command above, merge it to `main`, and tag that commit as `v<version>`. Publish the reviewed GitHub release to start `Publish to npm`; stable versions use `latest`, while prereleases use `next`. The workflow verifies the package before publishing it with npm trusted publishing and provenance.
+
+The first npm publication requires a maintainer with access to the `@traceroot-ai` scope. Subsequent releases require an npm trusted publisher bound to this repository's `npm-publish.yml` workflow and a protected `npm-publish` GitHub environment. No npm token is stored in the workflow.
 
 ---
 
